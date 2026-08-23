@@ -138,3 +138,41 @@ class TestLLMProviderInvoke:
             provider = self._make_provider(content)
             result = provider.invoke("prompt")
             assert isinstance(result, str)
+
+
+class TestMaxRetriesForwarding:
+    """Every provider must forward config.max_retries to its client."""
+
+    def test_openai_forwards_max_retries(self):
+        from market_simulation.llm.providers.openai import OpenAIProvider
+
+        config = LLMConfig(provider="openai", model="gpt-4o-mini", max_retries=3)
+        with patch("market_simulation.llm.providers.openai.ChatOpenAI") as mock_cls:
+            OpenAIProvider(config)._create_model()
+        assert mock_cls.call_args.kwargs["max_retries"] == 3
+
+    def test_anthropic_forwards_max_retries(self):
+        from market_simulation.llm.providers.anthropic import AnthropicProvider
+
+        config = LLMConfig(provider="anthropic", model="claude", max_retries=3)
+        with patch("market_simulation.llm.providers.anthropic.ChatAnthropic") as mock_cls:
+            AnthropicProvider(config)._create_model()
+        assert mock_cls.call_args.kwargs["max_retries"] == 3
+
+    def test_deepseek_forwards_max_retries(self, monkeypatch):
+        from market_simulation.llm.providers.deepseek import DeepSeekProvider
+
+        monkeypatch.setenv("DEEPSEEK_API_KEY", "test-key")
+        config = LLMConfig(provider="deepseek", model="deepseek-chat", max_retries=3)
+        with patch("market_simulation.llm.providers.deepseek.ChatOpenAI") as mock_cls:
+            DeepSeekProvider(config)._create_model()
+        assert mock_cls.call_args.kwargs["max_retries"] == 3
+
+    def test_gemini_forwards_max_retries(self):
+        """Gemini counts total attempts, so config.max_retries maps to N + 1."""
+        from market_simulation.llm.providers.gemini import GeminiProvider
+
+        config = LLMConfig(provider="gemini", model="gemini-2.0-flash", max_retries=3)
+        with patch("market_simulation.llm.providers.gemini.ChatGoogleGenerativeAI") as mock_cls:
+            GeminiProvider(config)._create_model()
+        assert mock_cls.call_args.kwargs["max_retries"] == 4

@@ -23,6 +23,11 @@ class GeminiProvider(LLMProvider):
             model=self.config.model,
             temperature=self.config.temperature,
             max_output_tokens=self.config.max_tokens,
+            # langchain-google-genai reads max_retries as a total attempt count
+            # (1 = no retries, 0 = "use the SDK default"), unlike OpenAI/Anthropic
+            # where it counts retries after the first attempt. Add 1 so that
+            # config.max_retries means the same number of retries everywhere.
+            max_retries=self.config.max_retries + 1,
             thinking_level="low",
             include_thoughts=True,
         )
