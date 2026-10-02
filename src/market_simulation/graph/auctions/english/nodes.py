@@ -51,6 +51,10 @@ def make_solicit_bid_node(
 
         bidder_id = active_ids[idx]
 
+        # The standing bidder cannot outbid itself — skip its turn
+        if bidder_id == state["standing_bidder_id"]:
+            return {"current_bidder_index": idx + 1}
+
         # Find bidder
         bidder = None
         for b in state["bidders"]:
@@ -142,9 +146,11 @@ def make_solicit_bid_node(
                     f"{len(new_active)} active remain."
                 )
 
+                # Removing the bidder shifts the list, so idx already
+                # points at the next bidder
                 return {
                     "active_bidder_ids": new_active,
-                    "current_bidder_index": idx + 1,
+                    "current_bidder_index": idx,
                     "bid_step": state["bid_step"] + 1,
                     "tool_usage_log": tool_usage_log,
                 }
@@ -193,7 +199,7 @@ def make_solicit_bid_node(
             new_active = [aid for aid in active_ids if aid != bidder_id]
             return {
                 "active_bidder_ids": new_active,
-                "current_bidder_index": idx + 1,
+                "current_bidder_index": idx,
                 "bid_step": state["bid_step"] + 1,
             }
 

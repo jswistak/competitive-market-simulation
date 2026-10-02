@@ -635,6 +635,15 @@ class TestSolicitBidNode:
         result = node(state, {})
         assert 0 not in result["active_bidder_ids"]
         assert len(result["active_bidder_ids"]) == 2
+        assert result["current_bidder_index"] == 0  # bidder 1 shifted into slot 0
+
+    def test_standing_bidder_skipped(self, sample_bidders, auction_prompts, mock_llm):
+        state = _make_english_state(sample_bidders)
+        state["standing_bidder_id"] = 0
+        node = make_solicit_bid_node(mock_llm, auction_prompts)
+        result = node(state, {})
+        assert result == {"current_bidder_index": 1}
+        mock_llm.invoke_structured.assert_not_called()
 
     def test_bid_below_min_treated_as_pass(self, sample_bidders, auction_prompts, mock_llm):
         mock_llm.invoke_structured.return_value = EnglishBidResponseWithReasoning(action="bid", bid=0.2, reasoning="")
@@ -1022,6 +1031,37 @@ class TestEnglishFullGraph:
         ar = result["auction_results"][0]
         assert ar["winner_id"] == 2
         assert ar["payment"] > 0
+
+    def test_no_bidder_skipped_after_pass(self, auction_prompts):
+        from market_simulation.graph.auctions.english import build_english_graph
+
+        asked = []
+
+        class MinBidLLM:
+            def __init__(self):
+                self.last_tool_log = []
+            def invoke_structured(self, prompt, response_model, callbacks=None):
+                asked.append(int(re.search(r"Bidder (\d+)", prompt).group(1)))
+                pv = float(re.search(r"value=(\d+\.?\d*)", prompt).group(1))
+                min_bid = float(re.search(r"standing=(\d+\.?\d*)", prompt).group(1)) + 0.5
+                if min_bid >= pv:
+                    return EnglishBidResponseWithReasoning(action="pass", bid=None, reasoning="")
+                return EnglishBidResponseWithReasoning(action="bid", bid=min_bid, reasoning="")
+
+        ac = AuctionConfig(
+            n_rounds=1,
+            bidders=BiddersConfig(num=5, value_min=0.0, value_max=10.0),
+            min_increment=0.5,
+            max_bidding_rounds=50,
+        )
+        ec = ExperimentConfig(auction_type="english", auction=ac)
+        state = create_auction_initial_state(ec, ac)
+        graph = build_english_graph("english", MinBidLLM(), auction_prompts)
+        result = graph.invoke(state, {"recursion_limit": 500})
+
+        assert asked[:2] == [0, 1]  # bidder 1 asked right after bidder 0 passes
+        bid_order = [b["bidder_id"] for b in result["bids"]]
+        assert all(a != b for a, b in zip(bid_order, bid_order[1:]))  # nobody outbids itself
 
 
 class TestDutchFullGraph:
