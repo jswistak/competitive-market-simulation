@@ -44,7 +44,7 @@ class AuctionType(str, Enum):
 class LLMConfig(_StrictModel):
     """LLM provider configuration."""
 
-    provider: Literal["openai", "anthropic", "gemini", "deepseek"] = "openai"
+    provider: Literal["openai", "anthropic", "gemini", "deepseek", "mi2"] = "openai"
     model: str = "gpt-4o-mini"
     temperature: float = 0.0
     max_tokens: int = 10
