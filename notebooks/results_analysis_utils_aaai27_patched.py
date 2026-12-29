@@ -440,7 +440,11 @@ def build_market_summary_table(round_metrics: pd.DataFrame, eq: Equilibrium,
     n_trades, efficiency and n_extramarginal are UNCONDITIONAL means over all
     simulated markets (no-trade rounds enter as zeros). mean_price and alpha
     are CONDITIONAL on at least one trade (pandas skips NaN); n_markets and
-    n_traded give their denominators."""
+    n_traded give their denominators.
+
+    Each statistic is followed by a *_sd column: the sample standard deviation
+    (ddof=1) across simulations for that round, over the same simulations as
+    its mean. It is NaN when fewer than two simulations contribute."""
     summary = round_metrics.groupby('round').agg(
         n_markets=('sim', 'nunique'),
         n_traded=('traded', 'sum'),
@@ -450,6 +454,13 @@ def build_market_summary_table(round_metrics: pd.DataFrame, eq: Equilibrium,
         n_trades_cond=('n_trades', lambda x: x[round_metrics.loc[x.index, 'traded']].mean()),
         n_extramarginal=('n_extramarginal', 'mean'),
     )
+    # Standard deviation across simulations (one observation per sim and round).
+    traded_only = round_metrics[round_metrics['traded']]
+    for c in ['n_trades', 'mean_price', 'alpha', 'efficiency',
+              'efficiency_cond', 'n_trades_cond', 'n_extramarginal']:
+        source = traded_only if c.endswith('_cond') else round_metrics
+        sd = source.groupby('round')[c.removesuffix('_cond')].std(ddof=1)
+        summary.insert(summary.columns.get_loc(c) + 1, f'{c}_sd', sd)
     summary['no_trade_rate'] = 1 - summary['n_traded'] / summary['n_markets']
     summary.insert(0, 'eq_quantity', eq.quantity)
     summary.insert(1, 'eq_price', eq.price)
@@ -462,8 +473,10 @@ def build_market_summary_table(round_metrics: pd.DataFrame, eq: Equilibrium,
     # format
     summary['n_traded'] = summary['n_traded'].astype(int)
     for c in ['n_trades', 'n_trades_cond', 'alpha', 'n_extramarginal']:
-        summary[c] = summary[c].round(1)
-    for c in ['eq_price', 'mean_price', 'efficiency', 'efficiency_cond', 'no_trade_rate']:
+        summary[[c, f'{c}_sd']] = summary[[c, f'{c}_sd']].round(1)
+    for c in ['mean_price', 'efficiency', 'efficiency_cond']:
+        summary[[c, f'{c}_sd']] = summary[[c, f'{c}_sd']].round(2)
+    for c in ['eq_price', 'no_trade_rate']:
         summary[c] = summary[c].round(2)
     return summary
 
