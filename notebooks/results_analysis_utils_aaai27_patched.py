@@ -10,10 +10,13 @@ and the supplementary material:
   4. Fill rate vs reservation price
   5. Cumulative fraction of quote-improvement sizes (ECDF)
   6. First attempted rent: first vs second mover
+  7. LLM vs. ZI-C comparison table (LaTeX, across experiments)
 """
 
 from __future__ import annotations
 
+import contextlib
+import io
 import re
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -22,6 +25,7 @@ import matplotlib.pyplot as plt
 import matplotlib.ticker as mtick
 import numpy as np
 import pandas as pd
+from scipy import stats
 
 
 # ============================================================
@@ -771,6 +775,84 @@ def run_full_analysis(results_path: Path, n_sims: int,
     report_all(data, metrics)
     figs = render_all_plots(data, metrics)
     return data, metrics, figs
+
+
+# ============================================================
+# §9. LLM vs. ZI-C COMPARISON TABLE (across experiments)
+# ============================================================
+
+def _mean_ci(x: pd.Series, level: float = 0.95) -> tuple[float, float, float]:
+    """Mean and t-interval; x holds one value per simulation."""
+    half = stats.t.ppf(0.5 + level / 2, len(x) - 1) * x.std(ddof=1) / np.sqrt(len(x))
+    return x.mean(), x.mean() - half, x.mean() + half
+
+
+def condition_stats(results_path: Path) -> dict:
+    """Summary of one experiment. Rounds within a simulation are dependent, so
+    they are averaged first and the CI is taken across simulations."""
+    import yaml
+    results_path = Path(results_path)
+    with open(results_path / "config_used.yaml") as f:
+        config = yaml.safe_load(f)
+    n_sims = config["experiment"]["n_simulations"]
+
+    with contextlib.redirect_stdout(io.StringIO()):  # silence the loader's prints
+        data = load_experiment_data(results_path, n_sims, config=config,
+                                    show_eq_plot=False)
+    rounds = compute_round_metrics(data.tx, data.eq,
+                                   sim_rounds=data.iter[["sim", "round"]])
+    per_sim = rounds.groupby("sim")[["efficiency", "n_trades"]].mean()
+    eff, eff_lo, eff_hi = _mean_ci(per_sim["efficiency"])
+    trades, trades_lo, trades_hi = _mean_ci(per_sim["n_trades"])
+
+    tx = data.tx
+    loss = (tx["price"] > tx["buyer_val"] + 1e-9) | (tx["price"] < tx["seller_cost"] - 1e-9)
+    return {
+        "efficiency": eff, "eff_lo": eff_lo, "eff_hi": eff_hi,
+        "trades": trades, "trades_lo": trades_lo, "trades_hi": trades_hi,
+        "no_trade": int((~rounds["traded"].astype(bool)).sum()),
+        # Checks, not printed in the LaTeX table
+        "n_sims": len(per_sim), "n_sims_config": n_sims, "n_rounds": len(rounds),
+        "max_iter": int(data.iter["iteration"].max()),
+        "eq_quantity": data.eq.quantity, "eq_price": data.eq.price,
+        "total_trades": len(tx), "loss_making_trades": int(loss.sum()),
+    }
+
+
+def _check_conditions(df: pd.DataFrame) -> None:
+    """The caption states these values once for all conditions, so they must agree."""
+    for label, r in df.iterrows():
+        if r["n_sims"] != r["n_sims_config"]:
+            print(f"WARNING {label}: loaded {int(r['n_sims'])} of {int(r['n_sims_config'])} simulations")
+    for col in ["n_sims", "n_rounds", "max_iter", "eq_quantity", "eq_price"]:
+        if df[col].nunique() > 1:
+            print(f"WARNING {col} differs across conditions: {df[col].to_dict()}")
+
+
+_COMPARISON_HEADER = r"""\begin{table}[t]
+\centering
+\small
+\begin{tabular}{@{}lccc@{}}
+\toprule
+Condition & Efficiency & Trades/round & No-trade rounds \\
+\midrule"""
+
+_COMPARISON_FOOTER = r"""\bottomrule
+\end{tabular}
+\caption{LLM agents compared with zero-intelligence constrained (ZI-C) traders at the baseline iteration cap ($T=300$). Entries are means over all 50 rounds (10 simulations of 5 rounds), with 95\% confidence intervals across simulations in square brackets. Rounds without trades count as zero. No-trade rounds is the number of rounds, out of 50, in which no trade occurred. Equilibrium quantity is 6.}
+\label{tab:zi-comparison}
+\end{table}"""
+
+
+def build_comparison_table(conditions: dict[str, str], results_root: Path
+                           ) -> tuple[pd.DataFrame, str]:
+    """conditions maps table label -> experiment_id. Returns (stats, LaTeX)."""
+    df = pd.DataFrame(
+        [condition_stats(Path(results_root) / exp_id) for exp_id in conditions.values()],
+        index=pd.Index(list(conditions), name="condition"),
+    )
+    _check_conditions(df)
+    return df
 
 
 # ============================================================
