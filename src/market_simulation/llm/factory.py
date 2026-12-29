@@ -8,6 +8,7 @@ from .providers.openai import OpenAIProvider
 from .providers.anthropic import AnthropicProvider
 from .providers.gemini import GeminiProvider
 from .providers.deepseek import DeepSeekProvider
+from .providers.mi2 import MI2Provider
 
 from ..tools.sandbox import SandboxManager
 
@@ -32,6 +33,7 @@ def create_llm(config: LLMConfig) -> LLMProvider:
         "anthropic": AnthropicProvider,
         "gemini": GeminiProvider,
         "deepseek": DeepSeekProvider,
+        "mi2": MI2Provider,
     }
 
     provider_class = providers.get(config.provider)
