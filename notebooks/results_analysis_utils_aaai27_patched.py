@@ -13,6 +13,7 @@ and the supplementary material:
   7. LLM vs. ZI-C comparison (table and chart)
   8. Effect of the iteration cap on alpha and efficiency
   9. Buyer-seller divergence in quote improvements, by model (ECDF panels)
+  10. First attempted rent, first vs second mover, by model
 """
 
 from __future__ import annotations
@@ -1008,6 +1009,131 @@ def plot_improvement_divergence(conditions: dict[str, str], results_root: Path,
             fig.legend(handles=handles, loc='center', frameon=False,
                        bbox_to_anchor=((box.x0 + box.x1) / 2, (box.y0 + box.y1) / 2))
         else:              # no empty slot: legend below the panels
+            fig.legend(handles=handles, loc='upper center', ncol=3, frameon=False,
+                       bbox_to_anchor=(0.5, 0.0))
+        plt.show()
+    return fig, table
+
+
+def _first_attempted_rents(results_path: Path) -> pd.DataFrame:
+    """First buy and first sell order of round 1 in each simulation, with the
+    attempted rent against the agent's own reservation price (same definition as
+    plot_first_attempted_rent). One row per simulation; columns are
+    (variable, 'first'/'second'). Needs only data/iteration_history_{sim}.csv."""
+    files = {int(f.stem.rsplit('_', 1)[1]): f
+             for f in (Path(results_path) / 'data').glob('iteration_history_*.csv')}
+    if not files:
+        raise FileNotFoundError(f"No iteration_history_*.csv in {results_path / 'data'}")
+    df = pd.concat([pd.read_csv(files[s]).assign(sim=s) for s in sorted(files)],
+                   ignore_index=True).sort_values(['sim', 'iteration'])
+    # opposite standing quote the agent faced (book state after the previous tick)
+    prev = df.sort_values(['sim', 'round', 'iteration']).groupby(['sim', 'round'])
+    is_buy = df['announcement_type'] == 'buy'
+    df['opposite_quote'] = prev['standing_ask'].shift().where(
+        is_buy, prev['standing_bid'].shift())
+
+    r1 = df[(df['round'] == 1) & (df['announcement_made'] == True)]
+    first = r1.groupby(['sim', 'announcement_type']).head(1).copy()
+    first = first[first.groupby('sim')['iteration'].transform('size') == 2]
+    sign = np.where(first['announcement_type'] == 'buy', 1, -1)
+    res = first['announcing_agent_reservation_price']
+    first['rent'] = (sign * (res - first['price'])).round(4) + 0.0  # + 0.0 turns -0.0 into 0.0
+    first['could_trade'] = sign * (res - first['opposite_quote']) >= 0
+    first['traded'] = first['order_outcome'] == 'traded'
+    first['side'] = first['announcement_type'].map({'buy': 'buyer', 'sell': 'seller'})
+    first['mover'] = np.where(first.groupby('sim').cumcount() == 0, 'first', 'second')
+    return first.pivot(index='sim', columns='mover',
+                       values=['side', 'rent', 'traded', 'could_trade'])
+
+
+def plot_mover_rent_comparison(conditions: dict[str, str], results_root: Path,
+                               ncols: int = 3) -> tuple[plt.Figure, pd.DataFrame]:
+    """First attempted rent in round 1, first vs second mover, one panel per model.
+    conditions maps label -> experiment_id.
+
+    Each line is one simulation, coloured by the side that moved first. Second
+    movers whose order traded at once (they accepted the standing quote) are
+    drawn as diamonds. Panels are ordered by the drop in median rent from first
+    to second mover. The shared y-axis is symlog: linear up to $1, log above.
+
+    Also returns one row per model (paired Wilcoxon test across simulations)."""
+    from matplotlib.lines import Line2D
+
+    data, rows = {}, {}
+    for label, experiment_id in conditions.items():
+        w = _first_attempted_rents(Path(results_root) / experiment_id)
+        f, s = w['rent']['first'].astype(float), w['rent']['second'].astype(float)
+        traded = w['traded']['second'].astype(bool)
+        data[label] = w
+        rows[label] = {
+            'n_sims': len(w), 'buyer_first': (w['side']['first'] == 'buyer').sum(),
+            'median_first': f.median(), 'median_second': s.median(),
+            'zero_first': (f == 0).sum(), 'zero_second': (s == 0).sum(),
+            'first_larger': (f > s).sum(), 'second_larger': (s > f).sum(),
+            'second_traded': traded.sum(),
+            'second_resting': (~traded).sum(),
+            'second_resting_zero': ((s == 0) & ~traded).sum(),
+            'second_could_trade': w['could_trade']['second'].astype(bool).sum(),
+            'wilcoxon_p': stats.wilcoxon(f, s).pvalue if (f != s).any() else np.nan,
+        }
+    table = pd.DataFrame.from_dict(rows, orient='index')
+    drop = table['median_first'] - table['median_second']
+    table = table.loc[drop.sort_values(ascending=False).index]
+
+    def dodge(values, step=0.055):
+        """Horizontal offsets that keep near-identical points apart."""
+        key = pd.Series(np.round(np.asarray(values, float) / 0.06))
+        rank, size = key.groupby(key).cumcount(), key.groupby(key).transform('size')
+        return ((rank - (size - 1) / 2) * step).to_numpy()
+
+    n = len(table)
+    ncols = min(ncols, n)
+    nrows = -(-n // ncols)
+    top = max(w['rent'].astype(float).to_numpy().max() for w in data.values())
+    with plt.rc_context({'font.family': 'DejaVu Sans', 'font.size': 9}):
+        fig, axes = plt.subplots(nrows, ncols, figsize=(7 / 3 * ncols, 2.7 * nrows),
+                                 sharey=True, squeeze=False)
+        for i, (ax, label) in enumerate(zip(axes.flat, table.index)):
+            w = data[label].sort_values([('side', 'first'), ('rent', 'first')])
+            f, s = w['rent']['first'].astype(float), w['rent']['second'].astype(float)
+            x1, x2 = 1 + dodge(f), 2 + dodge(s)
+            for a, b, y1, y2, side, traded in zip(x1, x2, f, s, w['side']['first'],
+                                                  w['traded']['second']):
+                col = SIDE_STYLES[side]['color']
+                ax.plot([a, b], [y1, y2], color=col, alpha=0.45, lw=1, zorder=2)
+                ax.scatter(a, y1, s=22, color=col, zorder=3)
+                ax.scatter(b, y2, s=26 if traded else 22, marker='D' if traded else 'o',
+                           facecolor=col if traded else 'white', edgecolor=col,
+                           linewidth=1.1, zorder=3)
+            ax.axhline(0, color='grey', lw=0.8, ls='--', alpha=0.6, zorder=1)
+            ax.set_title(label, fontsize=10)
+            ax.set_yscale('symlog', linthresh=1, linscale=1)
+            ax.set_ylim(-0.18, top * 1.35)
+            ax.yaxis.set_major_locator(mtick.FixedLocator([0, 0.5, 1, 2, 5, 10, 20]))
+            ax.yaxis.set_minor_locator(mtick.NullLocator())
+            ax.yaxis.set_major_formatter(mtick.FuncFormatter(lambda v, _: f'{v:g}'))
+            ax.set_xlim(0.5, 2.5)
+            ax.set_xticks([1, 2], ['First mover', 'Second mover'])
+            ax.grid(axis='y', linestyle=':', alpha=0.5)
+            if i % ncols == 0:
+                ax.set_ylabel('First attempted rent (\\$, symlog scale)')
+        for ax in axes.flat[n:]:
+            ax.set_visible(False)
+
+        handles = [Line2D([], [], color=SIDE_STYLES[k]['color'], lw=1.8,
+                          label=f"{SIDE_STYLES[k]['label']} moved first")
+                   for k in ('buyer', 'seller')]
+        dot = {'color': '#555555', 'ls': '', 'ms': 5}
+        handles += [Line2D([], [], marker='o', label='First order', **dot),
+                    Line2D([], [], marker='o', mfc='white',
+                           label='Response: new quote', **dot),
+                    Line2D([], [], marker='D', label='Response: immediate trade', **dot)]
+        fig.tight_layout()
+        if n < axes.size:  # legend goes in the first empty slot
+            box = axes.flat[n].get_position()
+            fig.legend(handles=handles, loc='center', frameon=False, fontsize=8.5,
+                       bbox_to_anchor=((box.x0 + box.x1) / 2, (box.y0 + box.y1) / 2))
+        else:
             fig.legend(handles=handles, loc='upper center', ncol=3, frameon=False,
                        bbox_to_anchor=(0.5, 0.0))
         plt.show()
