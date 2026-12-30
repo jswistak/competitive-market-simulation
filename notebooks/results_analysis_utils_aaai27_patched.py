@@ -12,6 +12,7 @@ and the supplementary material:
   6. First attempted rent: first vs second mover
   7. LLM vs. ZI-C comparison (table and chart)
   8. Effect of the iteration cap on alpha and efficiency
+  9. Buyer-seller divergence in quote improvements, by model (ECDF panels)
 """
 
 from __future__ import annotations
@@ -909,6 +910,108 @@ def plot_iteration_sensitivity(runs: dict[str, dict[int, str]], results_root: Pa
         fig.tight_layout()
         plt.show()
     return fig, pd.concat(values).reset_index()
+
+
+def _load_quote_improvements(results_path: Path) -> pd.DataFrame:
+    """Quote improvements pooled over all simulations of one experiment.
+    Needs only data/iteration_history_{sim}.csv."""
+    files = {int(f.stem.rsplit('_', 1)[1]): f
+             for f in (Path(results_path) / 'data').glob('iteration_history_*.csv')}
+    if not files:
+        raise FileNotFoundError(f"No iteration_history_*.csv in {results_path / 'data'}")
+    return compute_quote_improvements(pd.concat(
+        [pd.read_csv(files[s]).assign(sim=s) for s in sorted(files)], ignore_index=True))
+
+
+def _side_ecdfs(imp: pd.DataFrame) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Buyer and seller ECDFs evaluated at every observed improvement size."""
+    size = np.unique(imp['improvement'])
+    buyer, seller = (
+        np.searchsorted(np.sort(v), size, side='right') / len(v)
+        for v in (imp.loc[imp['side'] == s, 'improvement'] for s in ('buyer', 'seller')))
+    return size, buyer, seller
+
+
+def plot_improvement_divergence(conditions: dict[str, str], results_root: Path,
+                                ncols: int = 3) -> tuple[plt.Figure, pd.DataFrame]:
+    """ECDF of quote-improvement size for buyers and sellers, one panel per model.
+    conditions maps label -> experiment_id.
+
+    The buyer-seller gap is shaded and D is its maximum (the two-sample
+    Kolmogorov-Smirnov distance); panels are ordered by D. Curves start at
+    $0.01, so their left end is the share of improvements of at most $0.01.
+
+    Also returns one row per model: the pooled counts and shares, D, and a
+    comparison of the mean improvement of each side within each simulation
+    (paired Wilcoxon test; improvements within a simulation are dependent)."""
+    from matplotlib.lines import Line2D
+    from matplotlib.patches import Patch
+
+    imps, rows = {}, {}
+    for label, experiment_id in conditions.items():
+        imp = _load_quote_improvements(Path(results_root) / experiment_id)
+        _, buyer, seller = _side_ecdfs(imp)
+        by_side = imp.groupby('side')['improvement']
+        n, cent = by_side.size(), by_side.apply(lambda v: np.isclose(v, 0.01).mean())
+        per_sim = imp.groupby(['sim', 'side'])['improvement'].mean().unstack().dropna()
+        imps[label] = imp
+        rows[label] = {
+            'D': np.abs(seller - buyer).max(),
+            'n_buyer': n['buyer'], 'n_seller': n['seller'],
+            'one_cent_buyer': cent['buyer'], 'one_cent_seller': cent['seller'],
+            'mean_buyer': per_sim['buyer'].mean(), 'mean_seller': per_sim['seller'].mean(),
+            'n_sims': len(per_sim),
+            'sims_buyer_larger': (per_sim['buyer'] > per_sim['seller']).sum(),
+            'wilcoxon_p': stats.wilcoxon(per_sim['buyer'], per_sim['seller']).pvalue,
+        }
+    table = pd.DataFrame.from_dict(rows, orient='index').sort_values('D', ascending=False)
+
+    n = len(table)
+    ncols = min(ncols, n)
+    nrows = -(-n // ncols)
+    upper = max(imp['improvement'].max() for imp in imps.values())
+    gap_style = {'color': '#8a8a8a', 'alpha': 0.22, 'linewidth': 0}
+    handles = [Line2D([], [], color=SIDE_STYLES[s]['color'], lw=1.8,
+                      label=SIDE_STYLES[s]['label']) for s in ('buyer', 'seller')]
+    handles.append(Patch(label='Buyer\u2013seller gap', **gap_style))
+
+    with plt.rc_context({'font.family': 'DejaVu Sans', 'font.size': 9}):
+        fig, axes = plt.subplots(nrows, ncols, figsize=(7 / 3 * ncols, 2.5 * nrows),
+                                 sharex=True, sharey=True, squeeze=False)
+        for i, (ax, label) in enumerate(zip(axes.flat, table.index)):
+            size, buyer, seller = _side_ecdfs(imps[label])
+            keep = size >= 0.01
+            x = np.append(size[keep], upper)
+            buyer, seller = np.append(buyer[keep], 1), np.append(seller[keep], 1)
+            ax.fill_between(x, buyer, seller, step='post', **gap_style)
+            ax.step(x, buyer, where='post', color=SIDE_STYLES['buyer']['color'], lw=1.8)
+            ax.step(x, seller, where='post', color=SIDE_STYLES['seller']['color'], lw=1.8)
+            ax.text(0.95, 0.07, f"$D$ = {table.loc[label, 'D']:.2f}",
+                    ha='right', transform=ax.transAxes)
+            ax.set_title(label, fontsize=10)
+            ax.set_xscale('log')
+            ax.set_xlim(0.008, upper)
+            ax.set_ylim(0, 1.05)
+            ax.xaxis.set_major_locator(mtick.FixedLocator([0.01, 0.05, 0.25, 1]))
+            ax.xaxis.set_minor_locator(mtick.NullLocator())
+            ax.xaxis.set_major_formatter(mtick.FuncFormatter(lambda v, _: f'{v:g}'))
+            ax.set_xlabel('Improvement size ($, log scale)')
+            ax.tick_params(labelbottom=True)
+            if i % ncols == 0:
+                ax.set_ylabel('Cumulative fraction')
+            ax.grid(linestyle=':', alpha=0.4)
+        for ax in axes.flat[n:]:
+            ax.set_visible(False)
+        fig.tight_layout()
+        if n < axes.size:  # legend goes in the first empty slot
+            box = axes.flat[n].get_position()
+            fig.legend(handles=handles, loc='center', frameon=False,
+                       bbox_to_anchor=((box.x0 + box.x1) / 2, (box.y0 + box.y1) / 2))
+        else:              # no empty slot: legend below the panels
+            fig.legend(handles=handles, loc='upper center', ncol=3, frameon=False,
+                       bbox_to_anchor=(0.5, 0.0))
+        plt.show()
+    return fig, table
 
 
 # ============================================================
