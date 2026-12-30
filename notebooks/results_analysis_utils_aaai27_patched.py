@@ -10,7 +10,8 @@ and the supplementary material:
   4. Fill rate vs reservation price
   5. Cumulative fraction of quote-improvement sizes (ECDF)
   6. First attempted rent: first vs second mover
-  7. LLM vs. ZI-C comparison table (LaTeX, across experiments)
+  7. LLM vs. ZI-C comparison (table and chart)
+  8. Effect of the iteration cap on alpha and efficiency
 """
 
 from __future__ import annotations
@@ -778,81 +779,136 @@ def run_full_analysis(results_path: Path, n_sims: int,
 
 
 # ============================================================
-# §9. LLM vs. ZI-C COMPARISON TABLE (across experiments)
+# §9. COMPARISON ACROSS EXPERIMENTS
 # ============================================================
 
-def _mean_ci(x: pd.Series, level: float = 0.95) -> tuple[float, float, float]:
-    """Mean and t-interval; x holds one value per simulation."""
-    half = stats.t.ppf(0.5 + level / 2, len(x) - 1) * x.std(ddof=1) / np.sqrt(len(x))
-    return x.mean(), x.mean() - half, x.mean() + half
-
-
-def condition_stats(results_path: Path) -> dict:
-    """Summary of one experiment. Rounds within a simulation are dependent, so
-    they are averaged first and the CI is taken across simulations."""
+def _load_rounds(results_path: Path) -> tuple[ExperimentData, pd.DataFrame]:
+    """Load one experiment quietly and return it with its per-round metrics."""
     import yaml
-    results_path = Path(results_path)
-    with open(results_path / "config_used.yaml") as f:
+    with open(results_path / 'config_used.yaml') as f:
         config = yaml.safe_load(f)
-    n_sims = config["experiment"]["n_simulations"]
-
+    n_sims = config['experiment']['n_simulations']
     with contextlib.redirect_stdout(io.StringIO()):  # silence the loader's prints
         data = load_experiment_data(results_path, n_sims, config=config,
                                     show_eq_plot=False)
+    if data.iter['sim'].nunique() != n_sims:
+        print(f"WARNING: {results_path.name} has {data.iter['sim'].nunique()} "
+              f"of {n_sims} simulations")
     rounds = compute_round_metrics(data.tx, data.eq,
-                                   sim_rounds=data.iter[["sim", "round"]])
-    per_sim = rounds.groupby("sim")[["efficiency", "n_trades"]].mean()
-    eff, eff_lo, eff_hi = _mean_ci(per_sim["efficiency"])
-    trades, trades_lo, trades_hi = _mean_ci(per_sim["n_trades"])
-
-    tx = data.tx
-    loss = (tx["price"] > tx["buyer_val"] + 1e-9) | (tx["price"] < tx["seller_cost"] - 1e-9)
-    return {
-        "efficiency": eff, "eff_lo": eff_lo, "eff_hi": eff_hi,
-        "trades": trades, "trades_lo": trades_lo, "trades_hi": trades_hi,
-        "no_trade": int((~rounds["traded"].astype(bool)).sum()),
-        # Checks, not printed in the LaTeX table
-        "n_sims": len(per_sim), "n_sims_config": n_sims, "n_rounds": len(rounds),
-        "max_iter": int(data.iter["iteration"].max()),
-        "eq_quantity": data.eq.quantity, "eq_price": data.eq.price,
-        "total_trades": len(tx), "loss_making_trades": int(loss.sum()),
-    }
+                                   sim_rounds=data.iter[['sim', 'round']])
+    return data, rounds
 
 
-def _check_conditions(df: pd.DataFrame) -> None:
-    """The caption states these values once for all conditions, so they must agree."""
-    for label, r in df.iterrows():
-        if r["n_sims"] != r["n_sims_config"]:
-            print(f"WARNING {label}: loaded {int(r['n_sims'])} of {int(r['n_sims_config'])} simulations")
-    for col in ["n_sims", "n_rounds", "max_iter", "eq_quantity", "eq_price"]:
-        if df[col].nunique() > 1:
-            print(f"WARNING {col} differs across conditions: {df[col].to_dict()}")
+def _ci95(sd, n):
+    """Half-width of the 95% t-interval for a mean of n independent values."""
+    return stats.t.ppf(0.975, n - 1) * sd / np.sqrt(n)
 
 
-_COMPARISON_HEADER = r"""\begin{table}[t]
-\centering
-\small
-\begin{tabular}{@{}lccc@{}}
-\toprule
-Condition & Efficiency & Trades/round & No-trade rounds \\
-\midrule"""
+def build_comparison_table(conditions: dict[str, str],
+                           results_root: Path) -> pd.DataFrame:
+    """One row per condition; conditions maps label -> experiment_id.
+    Rounds within a simulation are dependent, so they are averaged first and
+    the confidence intervals are taken across simulations."""
+    rows = {}
+    for label, experiment_id in conditions.items():
+        data, rounds = _load_rounds(Path(results_root) / experiment_id)
+        per_sim = rounds.groupby('sim')[['efficiency', 'n_trades']].mean()
+        mean, ci = per_sim.mean(), _ci95(per_sim.std(), len(per_sim))
+        tx = data.tx
+        loss = ((tx['price'] > tx['buyer_val'] + 1e-9)
+                | (tx['price'] < tx['seller_cost'] - 1e-9))
+        rows[label] = {
+            'efficiency': mean['efficiency'],
+            'eff_lo': mean['efficiency'] - ci['efficiency'],
+            'eff_hi': mean['efficiency'] + ci['efficiency'],
+            'trades': mean['n_trades'],
+            'trades_lo': mean['n_trades'] - ci['n_trades'],
+            'trades_hi': mean['n_trades'] + ci['n_trades'],
+            'no_trade': (rounds['n_trades'] == 0).sum(),
+            'total_trades': len(tx),
+            'loss_making_trades': loss.sum(),
+            'max_iter': data.iter['iteration'].max(),
+        }
+    return pd.DataFrame.from_dict(rows, orient='index')
 
-_COMPARISON_FOOTER = r"""\bottomrule
-\end{tabular}
-\caption{LLM agents compared with zero-intelligence constrained (ZI-C) traders at the baseline iteration cap ($T=300$). Entries are means over all 50 rounds (10 simulations of 5 rounds), with 95\% confidence intervals across simulations in square brackets. Rounds without trades count as zero. No-trade rounds is the number of rounds, out of 50, in which no trade occurred. Equilibrium quantity is 6.}
-\label{tab:zi-comparison}
-\end{table}"""
+
+def plot_zi_comparison(comparison: pd.DataFrame, benchmark: str = 'ZI-C',
+                       eq_quantity: float = 6) -> plt.Figure:
+    """Efficiency and trades per round for each condition, with 95% confidence
+    intervals. comparison is the output of build_comparison_table."""
+    df = comparison.iloc[::-1]  # first condition at the top
+    colors = ['#8a8984' if c == benchmark else '#2a78d6' for c in df.index]
+    panels = [  # column, CI prefix, x label, reference value, reference label
+        ('efficiency', 'eff', 'Allocative efficiency',
+         df.loc[benchmark, 'efficiency'], benchmark),
+        ('trades', 'trades', 'Trades per round', eq_quantity, 'Equilibrium'),
+    ]
+    with plt.rc_context({'font.family': 'serif', 'mathtext.fontset': 'cm', 'font.size': 9}):
+        fig, axes = plt.subplots(1, 2, figsize=(6.5, 2.0), sharey=True)
+        for ax, (col, ci, xlabel, ref, ref_label) in zip(axes, panels):
+            xerr = [df[col] - df[f'{ci}_lo'], df[f'{ci}_hi'] - df[col]]
+            ax.barh(df.index, df[col], height=0.62, color=colors, xerr=xerr,
+                    capsize=2, ecolor='#333333', error_kw={'elinewidth': 0.9})
+            ax.axvline(ref, color='#333333', linestyle='--', linewidth=0.9, zorder=2.5)
+            ax.annotate(ref_label, (ref, 1), xycoords=('data', 'axes fraction'),
+                        xytext=(0, 3), textcoords='offset points', ha='center', fontsize=8)
+            ax.set_xlabel(xlabel)
+            ax.set_xlim(left=0)
+            ax.set_axisbelow(True)
+            ax.grid(axis='x', color='#e3e2de', linewidth=0.6)
+            ax.spines[['top', 'right']].set_visible(False)
+            ax.tick_params(length=0)
+        axes[0].set_xlim(0, 1)
+        fig.tight_layout()
+        plt.show()
+    return fig
 
 
-def build_comparison_table(conditions: dict[str, str], results_root: Path
-                           ) -> tuple[pd.DataFrame, str]:
-    """conditions maps table label -> experiment_id. Returns (stats, LaTeX)."""
-    df = pd.DataFrame(
-        [condition_stats(Path(results_root) / exp_id) for exp_id in conditions.values()],
-        index=pd.Index(list(conditions), name="condition"),
-    )
-    _check_conditions(df)
-    return df
+def plot_iteration_sensitivity(runs: dict[str, dict[int, str]], results_root: Path,
+                               metrics: tuple[str, ...] = ('alpha', 'efficiency')
+                               ) -> tuple[plt.Figure, pd.DataFrame]:
+    """Alpha and/or efficiency by round, one column per model and one bar per
+    iteration cap, with 95% confidence intervals across simulations.
+    runs maps model -> {iteration cap: experiment_id}, baseline cap first."""
+    ylabels = {'alpha': r'Price dispersion $\alpha$',
+               'efficiency': 'Allocative efficiency'}
+    ylabels = {m: ylabels[m] for m in metrics}
+    colors = ['#2a78d6', '#a9cdf5', '#d7e7fa']  # baseline cap matches plot_zi_comparison
+    values = []
+
+    with plt.rc_context({'font.family': 'serif', 'mathtext.fontset': 'cm', 'font.size': 9}):
+        fig, axes = plt.subplots(len(metrics), len(runs),
+                                 figsize=(3.25 * len(runs), 0.4 + 1.6 * len(metrics)),
+                                 sharex=True, sharey='row', squeeze=False)
+        for col, (model, caps) in enumerate(runs.items()):
+            width = 0.78 / len(caps)
+            for k, (cap, experiment_id) in enumerate(caps.items()):
+                _, rounds = _load_rounds(Path(results_root) / experiment_id)
+                for ax, metric in zip(axes[:, col], ylabels):
+                    # 'count' skips NaN, so alpha uses only rounds with trades
+                    v = rounds.groupby('round')[metric].agg(['mean', 'std', 'count'])
+                    v['ci'] = _ci95(v['std'], v['count'])
+                    ax.bar(v.index + (k - (len(caps) - 1) / 2) * width, v['mean'],
+                           width - 0.03, yerr=v['ci'], capsize=2, color=colors[k],
+                           ecolor='#333333', error_kw={'elinewidth': 0.9},
+                           label=f'$T={cap}$')
+                    values.append(v.assign(model=model, cap=cap, metric=metric))
+            axes[0, col].set_title(model, fontsize=10, pad=20)
+            axes[0, col].legend(loc='lower center', bbox_to_anchor=(0.5, 0.98),
+                                ncol=len(caps), frameon=False)
+            axes[-1, col].set_xlabel('Round')
+        for ax in axes.flat:
+            ax.set_axisbelow(True)
+            ax.locator_params(axis='y', nbins=5)
+            ax.grid(axis='y', color='#e3e2de', linewidth=0.6)
+            ax.spines[['top', 'right']].set_visible(False)
+            ax.tick_params(length=0)
+        for ax, ylabel in zip(axes[:, 0], ylabels.values()):
+            ax.set_ylabel(ylabel)
+        fig.align_ylabels()
+        fig.tight_layout()
+        plt.show()
+    return fig, pd.concat(values).reset_index()
 
 
 # ============================================================
